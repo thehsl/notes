@@ -1,2 +1,2 @@
 # Notes
-Do not go home before writing a sentence in DailyLog
+Do not go home before writing a sentence in `log`.

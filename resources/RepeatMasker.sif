@@ -1,0 +1,276 @@
+Bootstrap: docker
+From: debian:12
+
+%help
+    Container including RepeatMasker, RepeatModeler, and other dependencies.
+    This container is designed for interactive use via 'singularity shell'.
+
+%files
+
+%environment
+    export LANG="en_US.UTF-8"
+    export LANGUAGE="en_US:en"
+    export LC_ALL="en_US.UTF-8"
+    export PYTHONIOENCODING="utf8"
+    export PATH="/opt/RepeatMasker:/opt/RepeatMasker/util:/opt/RepeatModeler:/opt/RepeatModeler/util:/opt/ucsc_tools:/opt:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/opt/rmblast/bin:/bin"
+    export BLAST_USAGE_REPORT="false"
+    export REPEATMODELER_DIR="/opt/RepeatModeler"
+
+%post
+    # Start with a bash shell
+    #!/bin/bash
+    set -eu
+    
+    #==============================================================================
+    # INSTALL SYSTEM DEPENDENCIES
+    #==============================================================================
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get -y update && apt-get -y install \
+        gcc \
+        g++ \
+        make \
+        zlib1g-dev \
+        libgomp1 \
+        perl \
+        python3-h5py \
+        libfile-which-perl \
+        libtext-soundex-perl \
+        libjson-perl liburi-perl libwww-perl \
+        libdevel-size-perl \
+        aptitude ca-certificates \
+        curl wget \
+        vim nano \
+        procps strace \
+        libpam-systemd- \
+        python3-setuptools \
+        locales
+    
+    aptitude install -y ~pstandard ~prequired
+
+    # Clean up apt cache
+    apt-get clean
+    rm -rf /var/lib/apt/lists/*
+
+    #==============================================================================
+    # DOWNLOAD ALL SOURCE FILES
+    #==============================================================================
+    cd /opt
+
+    download() {
+      src="$1"
+      shift
+
+      if [ $# -ge 1 ]; then
+        name="$1"
+      else
+        name="${src##*/}"
+      fi
+
+      dest="src/$name"
+
+      if [ -n "${ALWAYS-}" ] || ! [ -f "$dest" ]; then
+        echo "Downloading $src to $dest"
+        curl -L -o "$dest" "$src"
+      fi
+    }
+
+    mkdir -p src
+
+    download http://www.repeatmasker.org/rmblast/rmblast-2.14.1+-x64-linux.tar.gz
+    download http://eddylab.org/software/hmmer/hmmer-3.4.tar.gz
+    download https://github.com/Benson-Genomics-Lab/TRF/archive/v4.09.1.tar.gz trf-4.09.1.tar.gz
+    download https://github.com/Dfam-consortium/RepeatScout/archive/refs/tags/v1.0.7.tar.gz RepeatScout-1.0.7.tar.gz
+    download http://www.repeatmasker.org/RECON-1.08.tar.gz
+    download https://github.com/weizhongli/cdhit/releases/download/V4.8.1/cd-hit-v4.8.1-2019-0228.tar.gz
+    download https://github.com/genometools/genometools/archive/v1.6.4.tar.gz gt-1.6.4.tar.gz
+    download https://github.com/oushujun/LTR_retriever/archive/v2.9.0.tar.gz LTR_retriever-2.9.0.tar.gz
+    download https://mafft.cbrc.jp/alignment/software/mafft-7.471-without-extensions-src.tgz
+    download https://github.com/TravisWheelerLab/NINJA/archive/1.00-cluster_only.tar.gz NINJA-cluster.tar.gz
+    download https://github.com/rmhubley/coseg/archive/refs/tags/coseg-0.2.3.tar.gz
+    download https://www.dfam.org/releases/Dfam_3.9/families/Dfam-RepeatMasker.lib.gz
+    download https://github.com/Dfam-consortium/RepeatAfterMe/archive/RepeatAfterMe_V0.0.7.tar.gz
+    download http://www.repeatmasker.org/RepeatMasker/RepeatMasker-4.2.1.tar.gz
+    download https://github.com/Dfam-consortium/RepeatModeler/archive/2.0.7.tar.gz RepeatModeler-2.0.7.tar.gz
+
+    for tool in faToTwoBit twoBitInfo twoBitToFa; do
+      download https://hgdownload.soe.ucsc.edu/admin/exe/linux.x86_64/"$tool"
+    done
+
+    cd ./src
+    sha256sum -b * > ../sha256sums.txt
+    cd ..
+    
+    #==============================================================================
+    # COMPILE AND INSTALL TOOLS FROM DOWNLOADED SOURCES
+    #==============================================================================
+
+    # Set working directory for source compilation
+    cd /opt/src
+
+    # Verify checksums
+    sha256sum -c ../sha256sums.txt
+
+    # Extract RMBlast
+    echo "Installing RMBlast..."
+    mkdir /opt/rmblast && \
+        tar --strip-components=1 -x -f /opt/src/rmblast-2.14.1+-x64-linux.tar.gz -C /opt/rmblast
+
+    # Compile HMMER
+    echo "Installing HMMER..."
+    tar -x -f hmmer-3.4.tar.gz \
+        && cd hmmer-3.4 \
+        && ./configure --prefix=/opt/hmmer && make && make install \
+        && make clean \
+        && cd ..
+
+    # Compile TRF
+    echo "Installing TRF..."
+    tar -x -f trf-4.09.1.tar.gz \
+        && cd TRF-4.09.1 \
+        && mkdir build && cd build \
+        && ../configure && make && cp ./src/trf /opt/trf \
+        && cd ../.. && rm -rf TRF-4.09.1
+
+    # Compile RepeatScout
+    echo "Installing RepeatScout..."
+    tar -x -f RepeatScout-1.0.7.tar.gz \
+        && cd RepeatScout-1.0.7 \
+        && mv README.md README \
+        && sed -i 's#^INSTDIR =.*#INSTDIR = /opt/RepeatScout#' Makefile \
+        && make install \
+        && cd ..
+
+    # Compile and configure RECON
+    echo "Installing RECON..."
+    tar -x -f RECON-1.08.tar.gz \
+        && mv RECON-1.08 /opt/RECON \
+        && cd /opt/RECON \
+        && make -C src && make -C src install \
+        && cp 00README bin/ \
+        && sed -i 's#^\$path =.*#$path = "/opt/RECON/bin";#' scripts/recon.pl \
+        && cd /opt/src
+
+    # Compile cd-hit
+    echo "Installing cd-hit..."
+    tar -x -f cd-hit-v4.8.1-2019-0228.tar.gz \
+        && cd cd-hit-v4.8.1-2019-0228 \
+        && make && mkdir /opt/cd-hit && PREFIX=/opt/cd-hit make install \
+        && cd ..
+
+    # Compile genometools (for ltrharvest)
+    echo "Installing genometools..."
+    tar -x -f gt-1.6.4.tar.gz \
+        && cd genometools-1.6.4 \
+        && make -j4 cairo=no && make cairo=no prefix=/opt/genometools install \
+        && make cleanup \
+        && cd ..
+
+    # Configure LTR_retriever
+    echo "Configuring LTR_retriever..."
+    cd /opt \
+        && tar -x -f src/LTR_retriever-2.9.0.tar.gz \
+        && mv LTR_retriever-2.9.0 LTR_retriever \
+        && cd LTR_retriever \
+        && sed -i \
+            -e 's#BLAST+=#BLAST+=/opt/rmblast/bin#' \
+            -e 's#RepeatMasker=#RepeatMasker=/opt/RepeatMasker#' \
+            -e 's#HMMER=#HMMER=/opt/hmmer/bin#' \
+            -e 's#CDHIT=#CDHIT=/opt/cd-hit#' \
+            -e 's#TEsorter=#TEsorter=/opt/TEsorter/dist#' \
+            paths \
+        && cd /opt/src
+    
+    # Compile MAFFT
+    echo "Installing MAFFT..."
+    tar -x -f mafft-7.471-without-extensions-src.tgz \
+        && cd mafft-7.471-without-extensions/core \
+        && sed -i 's#^PREFIX =.*#PREFIX = /opt/mafft#' Makefile \
+        && make clean && make && make install \
+        && make clean \
+        && cd ../..
+
+    # Compile NINJA
+    echo "Installing NINJA..."
+    cd /opt \
+        && tar --strip-components=1 -x -f src/NINJA-cluster.tar.gz \
+        && cd NINJA \
+        && make clean && make all \
+        && cd .. \
+        && mv LICENSE ./NINJA \
+        && mv README.md ./NINJA \
+        && cd /opt/src
+
+    # Move UCSC tools
+    echo "Installing UCSC Tools..."
+    mkdir /opt/ucsc_tools && \
+        mv /opt/src/faToTwoBit /opt/ucsc_tools/faToTwoBit; \
+        mv /opt/src/twoBitInfo /opt/ucsc_tools/twoBitInfo; \
+        mv /opt/src/twoBitToFa /opt/ucsc_tools/twoBitToFa;
+
+    # Configure RepeatMasker
+    echo "Configuring RepeatMasker..."
+    cd /opt \
+        && tar -x -f src/RepeatMasker-4.2.1.tar.gz \
+        && chmod a+w RepeatMasker/Libraries \
+        && chmod a+w RepeatMasker/Libraries/famdb \
+        && cd RepeatMasker \
+        && perl configure \
+            -hmmer_dir=/opt/hmmer/bin \
+            -rmblast_dir=/opt/rmblast/bin \
+            -libdir=/opt/RepeatMasker/Libraries \
+            -trf_prgm=/opt/trf \
+            -default_search_engine=rmblast
+    
+    # Add Dfam library to RepeatMasker
+    gunzip -c /opt/src/Dfam-RepeatMasker.lib.gz > Libraries/RepeatMasker.lib
+    /opt/rmblast/bin/makeblastdb -dbtype nucl -in Libraries/RepeatMasker.lib
+    
+    cd /opt/src
+
+    # Unpack RepeatAfterMe
+    echo "Installing RepeatAfterMe..."
+    cd /opt \
+        && tar -x -f src/RepeatAfterMe_V0.0.7.tar.gz \
+        && mv RepeatAfterMe-RepeatAfterMe_V0.0.7  RepeatAfterMe \
+        && cd RepeatAfterMe \
+        && make INSTDIR=/opt/RepeatAfterMe \
+        && cd /opt/src
+
+    # Configure RepeatModeler
+    echo "Configuring RepeatModeler..."
+    cd /opt \
+        && tar -x -f src/RepeatModeler-2.0.7.tar.gz \
+        && mv RepeatModeler-2.0.7 RepeatModeler \
+        && cd RepeatModeler \
+        && perl configure \
+            -cdhit_dir=/opt/cd-hit -genometools_dir=/opt/genometools/bin \
+            -ltr_retriever_dir=/opt/LTR_retriever -mafft_dir=/opt/mafft/bin \
+            -ninja_dir=/opt/NINJA -recon_dir=/opt/RECON/bin \
+            -repeatmasker_dir=/opt/RepeatMasker \
+            -rmblast_dir=/opt/rmblast/bin -rscout_dir=/opt/RepeatScout \
+            -trf_dir=/opt \
+            -ucsctools_dir=/opt/ucsc_tools \
+            -repeatafterme_dir=/opt/RepeatAfterMe
+
+    #==============================================================================
+    # FINAL CONFIGURATION & CLEANUP
+    #==============================================================================
+
+    # Set custom bash prompt
+    echo "PS1='(dfam-tetools \w)\\$ '" >> /etc/bash.bashrc
+
+    # Set the locale
+    sed -i '/en_US.UTF-8/s/^# //g' /etc/locale.gen && \
+        locale-gen
+
+    # Make UCSC tools executable
+    chmod +x /opt/ucsc_tools/*
+    
+    # Clean up the source directory
+    rm -rf /opt/src
+    rm /opt/sha256sums.txt
+
+
+%runscript
+    echo "Welcome to the RepeatMasker container."
+    exec /bin/bash "$@"

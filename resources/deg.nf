@@ -215,11 +215,13 @@ process CLUSTER_HEATMAP {
     library(pheatmap)
     library(ggplot2)
     library(viridis)    
+    library(RColorBrewer)
 
     tpm <- read.table("${tpm_matrix}", header=TRUE, row.names=1, sep="\\t", check.names=FALSE)
     samples <- read.csv("${samplesheet}", header=TRUE, check.names=FALSE)
     
-    group_order <- c("CH_Petal", "CL_Petal", "CH_dlStamen", "CL_dlStamen", "CH_vStamen", "CL_vStamen", "CH_Carpel", "CL_Carpel")
+    #group_order <- c("CH_Petal", "CL_Petal", "CH_dlStamen", "CL_dlStamen", "CH_vStamen", "CL_vStamen", "CH_Carpel", "CL_Carpel")
+    group_order <- c("CH_Carpel", "CL_Carpel", "CH_vStamen", "CL_vStamen", "CH_Petal", "CL_Petal", "CH_dlStamen", "CL_dlStamen")
     
     type <- ifelse(grepl("CH", samples\$Sample_ID, ignore.case=TRUE), "CH", "CL")
     
@@ -325,9 +327,122 @@ process CLUSTER_HEATMAP {
              cluster_cols=FALSE,
              clustering_method="ward.D2",
              scale="none", 
-             color=viridis(100),
+             # color=viridis(100),
+             color=colorRampPalette(brewer.pal(9, "BuPu"))(100),
              border_color = NA,
              main="DEG Heatmap (log2(TPM + 1))")
+    dev.off()
+    """
+}
+
+process PCA_PLOT {
+    publishDir "${params.outdir}/PCA", mode: 'copy'
+
+    input:
+    path tpm_matrix
+    path samplesheet
+    path deg_files
+
+    output:
+    path "DEG_PCA_Plots.pdf"
+    path "max_deg_log2_tpm_p1.txt"
+
+    script:
+    """
+    #!/usr/bin/env Rscript
+    library(ggplot2)
+
+    tpm <- read.table("${tpm_matrix}", header=TRUE, row.names=1, sep="\\t", check.names=FALSE)
+    samples <- read.csv("${samplesheet}", header=TRUE, check.names=FALSE)
+
+    samples\$Type <- factor(ifelse(grepl("CH", samples\$Sample_ID, ignore.case=TRUE), "CH", "CL"), levels=c("CH", "CL"))
+    
+    organ_vec <- rep("Unknown", nrow(samples))
+    organ_vec[grepl("Petal", samples\$Sample_ID, ignore.case=TRUE)] <- "Petal"
+    organ_vec[grepl("Carpel", samples\$Sample_ID, ignore.case=TRUE)] <- "Carpel"
+    organ_vec[grepl("v.*Stamen|v.*stamen", samples\$Sample_ID, ignore.case=TRUE)] <- "vStamen"
+    organ_vec[grepl("dl.*Stamen|dl.*stamen", samples\$Sample_ID, ignore.case=TRUE)] <- "dlStamen"
+    samples\$Organ <- factor(organ_vec, levels=c("Petal", "dlStamen", "vStamen", "Carpel"))
+    
+    samples\$group <- factor(paste0(samples\$Type, "_", samples\$Organ))
+
+    log_tpm <- log2(tpm + 1)
+
+    deg_list <- list.files(pattern=".*\\\\.edgeR\\\\.txt\$")
+    all_degs <- c()
+    for(f in deg_list) {
+        if(file.info(f)\$size > 50) {
+            res <- read.table(f, header=TRUE, sep="\\t", check.names=FALSE)
+            if (nrow(res) > 0 && "FDR" %in% colnames(res)) {
+                sig <- res[res\$FDR < 0.05 & abs(res\$logFC) > 1, ]
+                all_degs <- c(all_degs, sig\$gene)
+            }
+        }
+    }
+    unique_degs <- unique(all_degs)
+    unique_degs <- unique_degs[!is.na(unique_degs)]
+
+    if(length(unique_degs) < 3) {
+        pdf("DEG_PCA_Plots.pdf")
+        plot.new()
+        text(0.5, 0.5, "Not enough DEGs found for PCA (Requires at least 3)")
+        dev.off()
+        q()
+    }
+
+    deg_mat <- log_tpm[unique_degs, samples\$Sample_ID, drop=FALSE]
+    deg_mat <- deg_mat[apply(deg_mat, 1, var) > 0, ]
+    write.table(max(deg_mat), "max_deg_log2_tpm_p1.txt", row.names = FALSE, quote = FALSE)
+    
+    pca <- prcomp(t(deg_mat), scale. = TRUE)
+    pca_data <- as.data.frame(pca\$x)
+    pca_data\$Sample <- rownames(pca_data)
+    
+    pca_data\$Type <- samples\$Type[match(pca_data\$Sample, samples\$Sample_ID)]
+    pca_data\$Organ <- samples\$Organ[match(pca_data\$Sample, samples\$Sample_ID)]
+
+    variance <- summary(pca)\$importance[2, ] * 100
+
+    type_colors <- c("CH" = "purple", "CL" = "green")
+
+    pca_data\$Organ_Label <- c(
+      "Petal" = "bold(Pe)", 
+      "dlStamen" = "bold(St^d)", 
+      "vStamen" = "bold(St^v)", 
+      "Carpel" = "bold(Ca)"
+    )[pca_data\$Organ]
+
+    p12 <- ggplot(pca_data, aes(x=PC1, y=PC2, color=Type, label=Organ_Label)) +
+        geom_text(size=4, alpha=0.8, parse=TRUE) +
+        scale_color_manual(values=type_colors) +
+        theme_bw() +
+        labs(x=paste0("PC1 (", round(variance[1], 1), "%)"),
+             y=paste0("PC2 (", round(variance[2], 1), "%)"),
+             title="PCA based on DEGs (PC1 vs PC2)") +
+        theme(
+            panel.grid.major = element_blank(),
+            panel.grid.minor = element_blank(),
+            panel.border = element_rect(color = "black", fill = NA, linewidth = 1),
+            plot.title = element_text(face="bold", hjust=0.5)
+        )
+
+    p23 <- ggplot(pca_data, aes(x=PC2, y=PC3, color=Type, label=Organ_Label)) +
+        geom_text(size=4, alpha=0.8, parse=TRUE) +
+        scale_color_manual(values=type_colors) +
+        theme_bw() +
+        labs(x=paste0("PC2 (", round(variance[2], 1), "%)"),
+             y=paste0("PC3 (", round(variance[3], 1), "%)"),
+             title="PCA based on DEGs (PC2 vs PC3)") +
+        theme(
+            panel.grid.major = element_blank(),
+            panel.grid.minor = element_blank(),
+            panel.border = element_rect(color = "black", fill = NA, linewidth = 1),
+            plot.title = element_text(face="bold", hjust=0.5)
+        )
+
+    pdf("DEG_PCA_Plots.pdf", width=8, height=6)
+    print(p12)
+    print(p23)
     dev.off()
     """
 }
@@ -374,4 +489,6 @@ workflow {
     VOLCANO_PLOT(deg_results)
     
     CLUSTER_HEATMAP(matrix_ch.tpm, samplesheet_ch.first(), deg_results.map { it[2] }.collect())
+
+    PCA_PLOT(matrix_ch.tpm, samplesheet_ch.first(), deg_results.map { it[2] }.collect())
 }
